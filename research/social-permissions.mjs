@@ -1,3 +1,4 @@
+import { diagnostic, outcome } from './provider-diagnostics.mjs';
 /**
  * Read-only authorization diagnostic for Gaetano's separate Facebook Login token.
  * It does not configure Meta webhooks, comment on another profile, send DMs,
@@ -55,19 +56,24 @@ export function makeScopeObserver({pool,installedToken,meta,configured}){
    return visibleActionMatrix({grants,check_status:'ok',checked_at:new Date()});
  }
  async function observe(){
-   if(busy||!configured())return;
+   if(busy)return outcome('busy');
+   if(!configured())return outcome('blocked',{diagnostics:[{category:'not_configured'}]});
    busy=true;
+   let checks=0;
    try {
      await init();
      const prev=await pool.query("SELECT checked_at FROM gaetano_social_scopes WHERE id='gaetano'");
-     if(prev.rows[0]?.checked_at && Date.now()-new Date(prev.rows[0].checked_at).getTime()<6*60*60*1000)return;
+     if(prev.rows[0]?.checked_at && Date.now()-new Date(prev.rows[0].checked_at).getTime()<6*60*60*1000)return outcome('skipped',{skips:1});
      const {token}=await installedToken();
+     checks++;
      const grants=normalizeGrantedScopes(await meta('me/permissions',token));
      await pool.query("INSERT INTO gaetano_social_scopes(id,grants,check_status,checked_at) VALUES('gaetano',$1::jsonb,'ok',NOW()) ON CONFLICT(id) DO UPDATE SET grants=EXCLUDED.grants,check_status=EXCLUDED.check_status,checked_at=NOW()",[JSON.stringify(grants)]);
      // Only capability flags are logged; never usernames, app-scoped user, or tokens.
      console.log('gaetano_social_permissions_checked mentions='+String(requiredMentionScopes.every(s=>grants[s])));
-   }catch{
+     return outcome('succeeded',{checks,successes:1});
+   }catch(err){
      console.log('gaetano_social_permission_check_unavailable');
+     return outcome('failed',{checks,diagnostics:[diagnostic(err)]});
    }finally{busy=false;}
  }
  async function read(){

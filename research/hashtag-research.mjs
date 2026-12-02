@@ -1,3 +1,4 @@
+import { diagnostic, outcome } from './provider-diagnostics.mjs';
 /**
  * Experimental, read-only Instagram Hashtag Search through Facebook Login.
  * The Meta feature may require additional Public Content Access review.
@@ -24,17 +25,21 @@ export function createHashtagReader({pool,installedToken,meta,igId,configured}){
   await pool.query("CREATE TABLE IF NOT EXISTS gaetano_hashtag_sources (tag TEXT NOT NULL,media_id TEXT NOT NULL,permalink TEXT NOT NULL,media_type TEXT,published_at TIMESTAMPTZ,seen_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),PRIMARY KEY(tag,media_id))");
  }
  async function scan(){
-  if(busy||!configured())return;
+  if(busy)return outcome('busy');
+  if(!configured())return outcome('blocked',{diagnostics:[{category:'not_configured'}]});
   busy=true;
+  let checks=0,successes=0,skips=0;
+  const diagnostics=[];
   try{
    await init();
    const {token}=await installedToken();
    for(const tag of allowedTags){
     const last=await pool.query("SELECT read_at,last_status FROM gaetano_hashtag_reads WHERE tag=$1",[tag]);
     const prior=last.rows?.[0],age=prior?.read_at?Date.now()-new Date(prior.read_at).getTime():Infinity;
-    if(age<24*60*60*1000)continue;
-    if(prior?.last_status==='provider_unavailable'&&age<48*60*60*1000)continue;
+    if(age<24*60*60*1000){skips++;continue;}
+    if(prior?.last_status==='provider_unavailable'&&age<48*60*60*1000){skips++;continue;}
     let status='provider_unavailable';
+    checks++;
     try{
       const search=await meta('ig_hashtag_search',token,{user_id:igId,q:tag});
       const hashId=String(search?.data?.[0]?.id||'');
@@ -51,7 +56,9 @@ export function createHashtagReader({pool,installedToken,meta,igId,configured}){
         ]);
       }
       status='ok';
-    }catch{
+      successes++;
+    }catch(err){
+      diagnostics.push(diagnostic(err));
       // Meta does not expose a verified missing permission in every error.
       // Never assert one from the provider's HTTP or numeric error alone.
       status='provider_unavailable';
@@ -60,7 +67,8 @@ export function createHashtagReader({pool,installedToken,meta,igId,configured}){
     console.log('gaetano_hashtag_research_'+status);
    }
    await pool.query("DELETE FROM gaetano_hashtag_sources WHERE seen_at<NOW()-INTERVAL '14 days'");
-  }catch{console.log('gaetano_hashtag_scan_unavailable')}
+   return outcome(diagnostics.length?(successes?'partial':'failed'):(checks?'succeeded':'skipped'),{checks,successes,skips,diagnostics});
+  }catch(err){console.log('gaetano_hashtag_scan_unavailable');return outcome('failed',{checks,successes,skips,diagnostics:[...diagnostics,diagnostic(err)]});}
   finally{busy=false}
  }
  async function readPublic(){

@@ -41,7 +41,10 @@ test('read errors do not claim an empty feed',async()=>{
    throw Error('offline');
   }
  });
- await observer.observe();
+ const result=await observer.observe();
+ assert.equal(result.status,'partial');
+ assert.equal(result.checks,2);
+ assert.equal(result.successes,1);
  const insertion=q.find(([sql])=>sql.includes('INSERT INTO gaetano_ig_pulse'));
  assert.equal(insertion[1].at(-2),'media_unavailable');
 });

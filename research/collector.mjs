@@ -1,3 +1,4 @@
+import { diagnostic, outcome } from './provider-diagnostics.mjs';
 // Private, bounded observation cache. This does not inspect images or create art.
 export function makeResearchCollector({ pool, installedToken, meta, igId, approved, sanitizeDiscovery, configured }) {
   let active = false;
@@ -6,10 +7,12 @@ export function makeResearchCollector({ pool, installedToken, meta, igId, approv
     await pool.query("CREATE TABLE IF NOT EXISTS gaetano_research_scans (username TEXT PRIMARY KEY, last_scan_at TIMESTAMPTZ NOT NULL, last_status TEXT NOT NULL)");
   }
   async function scan() {
-    if(active) return;
+    if(active) return outcome('busy');
     active=true;
+    let checks=0,successes=0,skips=0;
+    const diagnostics=[];
     try {
-      if(!configured()) { console.log('gaetano_research_not_configured'); return; }
+      if(!configured()) { console.log('gaetano_research_not_configured'); return outcome('blocked',{diagnostics:[{category:'not_configured'}]}); }
       const { token }=await installedToken();
       await initialize();
       const targets=[...approved].slice(0,8);
@@ -17,7 +20,8 @@ export function makeResearchCollector({ pool, installedToken, meta, igId, approv
         try {
           const prev=await pool.query("SELECT last_scan_at FROM gaetano_research_scans WHERE username=$1",[username]);
           const last=prev.rows[0]?.last_scan_at?new Date(prev.rows[0].last_scan_at).getTime():0;
-          if(last && Date.now()-last < 20*60*60*1000)continue;
+          if(last && Date.now()-last < 20*60*60*1000){skips++;continue;}
+          checks++;
           const count=3;
           const base='business_discovery.username('+username+'){username,media.limit('+count+'){id,caption,media_type,permalink,timestamp';
           let result,hasVisualFields=true;
@@ -35,9 +39,11 @@ export function makeResearchCollector({ pool, installedToken, meta, igId, approv
             ]);
           }
           await pool.query("INSERT INTO gaetano_research_scans(username,last_scan_at,last_status) VALUES($1,NOW(),'ok') ON CONFLICT(username) DO UPDATE SET last_scan_at=NOW(),last_status='ok'",[username]);
+          successes++;
           // No captions, media URLs, private identifiers, or bearer tokens in logs.
           console.log('gaetano_research_scan_ok count='+clean.media.length+' rich_metadata='+hasVisualFields);
-        }catch{
+        }catch(err){
+          diagnostics.push(diagnostic(err));
           // Even unsuccessful requests are durable observations. Avoid unbounded
           // retries on restart and distinguish an unavailable target from no posts.
           try {
@@ -49,8 +55,10 @@ export function makeResearchCollector({ pool, installedToken, meta, igId, approv
       }
       // Research cache is temporary, not the durable artistic reference archive.
       await pool.query("DELETE FROM gaetano_research_posts WHERE last_seen_at < NOW() - INTERVAL '14 days'");
+      return outcome(diagnostics.length?(successes?'partial':'failed'):(checks?'succeeded':'skipped'),{checks,successes,skips,diagnostics});
     }catch(err){
       console.log(err?.code==='authorization_expired'?'gaetano_research_authorization_expired':'gaetano_research_scan_unavailable');
+      return outcome('failed',{checks,successes,skips,diagnostics:[...diagnostics,diagnostic(err)]});
     }finally {active=false;}
   }
   async function readArchive(limit=20) {

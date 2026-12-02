@@ -13,6 +13,8 @@ import { publicReadingMap } from './artist-roster.mjs';
 import { studioHTML } from './studio.mjs';
 import { fieldHTML } from './field.mjs';
 import { verifyCreativeRelease } from './release-check.mjs';
+import { readProviderJSON } from './provider-diagnostics.mjs';
+import { createExecutionHealth } from './execution-health.mjs';
 import { REQUIRED_PERMISSIONS, MENTION_PERMISSIONS, authorizeURL, secureEqual, sealToken, openToken, ownedInstagramMatches, isValidUsername, sanitizeDiscovery } from './security.mjs';
 
 const e=process.env;
@@ -21,6 +23,7 @@ const graphBase='https://graph.facebook.com/'+version;
 const required=['META_APP_ID','META_APP_SECRET','META_REDIRECT_URI','META_PAGE_ID','META_IG_ID','OWNER_META_ASID','TOKEN_ENCRYPTION_KEY','RESEARCH_READ_KEY','DATABASE_URL'];
 const configured=()=>required.every(k=>e[k]&&e[k].trim());
 const pool=new Pool({connectionString:e.DATABASE_URL||'postgresql://unconfigured@127.0.0.1/no_database',max:2,connectionTimeoutMillis:5000});
+const executionHealth=createExecutionHealth({pool});
 const approved=new Set((e.RESEARCH_ALLOWLIST||'micahlexier').split(',').map(x=>x.trim().toLowerCase()).filter(isValidUsername));
 let created=false,creating=null,times=[];
 function send(res,n,data,type='application/json; charset=utf-8'){
@@ -40,10 +43,7 @@ async function init(){
 async function meta(path,token,params={}){
  const u=new URL(graphBase+'/'+path);
  for(const [k,v] of Object.entries(params))u.searchParams.set(k,String(v));
- const response=await fetch(u,{headers:{Authorization:'Bearer '+token},redirect:'error',signal:AbortSignal.timeout(16000)});
- const body=await response.json().catch(()=>({}));
- if(!response.ok||body.error)throw error('meta_request_failed');
- return body;
+ return readProviderJSON(fetch,u,{headers:{Authorization:'Bearer '+token},redirect:'error',signal:AbortSignal.timeout(16000)});
 }
 async function graphPost(path,token,params={}){
  const u=new URL(graphBase+'/'+path);
@@ -174,6 +174,11 @@ const server=http.createServer(async(req,res)=>{
     catch{return send(res,503,{status:'mention_queue_unavailable'})}
   }
   if(req.method==='GET'&&u.pathname==='/health')return send(res,200,{status:'ok',configured:Boolean(configured())});
+  if(req.method==='GET'&&u.pathname==='/internal/execution-health'){
+    if(!authenticated(req))return send(res,401,{status:'unauthorized'});
+    try{return send(res,200,await executionHealth.read(Number(u.searchParams.get('limit')||20)));}
+    catch{return send(res,503,{status:'execution_history_unavailable'});}
+  }
   if(req.method==='GET'&&u.pathname==='/field/returns'){
     const phaseValue=u.searchParams.get('phase');
     if(phaseValue!==null && !/^[0-3]$/.test(phaseValue))return send(res,400,{status:'invalid_phase'});
@@ -305,9 +310,13 @@ const server=http.createServer(async(req,res)=>{
 });
 const release=verifyCreativeRelease();
 console.log('gaetano_field_release_checked count='+release.checks+' events='+release.fieldEvents);
-server.listen(Number(e.PORT)||10000,'0.0.0.0',()=>{console.log('gaetano_meta_research_ready');setTimeout(()=>{void researchCollector.scan();},8000).unref();setTimeout(()=>{void ownedObserver.observe();},12000).unref();setTimeout(()=>{void socialScopes.observe();},16000).unref();setTimeout(()=>{void hashtags.scan();},20000).unref();});
-setInterval(()=>{void researchCollector.scan();},6*60*60*1000).unref();
-setInterval(()=>{void ownedObserver.observe();},6*60*60*1000).unref();
-setInterval(()=>{void socialScopes.observe();},8*60*60*1000).unref();
-setInterval(()=>{void hashtags.scan();},24*60*60*1000).unref();
+const runResearch=()=>executionHealth.run('research_sources',()=>researchCollector.scan());
+const runAccount=()=>executionHealth.run('owned_account',()=>ownedObserver.observe());
+const runScopes=()=>executionHealth.run('scope_read',()=>socialScopes.observe());
+const runHashtags=()=>executionHealth.run('hashtags',()=>hashtags.scan());
+server.listen(Number(e.PORT)||10000,'0.0.0.0',()=>{console.log('gaetano_meta_research_ready');setTimeout(()=>{void runResearch();},8000).unref();setTimeout(()=>{void runAccount();},12000).unref();setTimeout(()=>{void runScopes();},16000).unref();setTimeout(()=>{void runHashtags();},20000).unref();});
+setInterval(()=>{void runResearch();},6*60*60*1000).unref();
+setInterval(()=>{void runAccount();},6*60*60*1000).unref();
+setInterval(()=>{void runScopes();},8*60*60*1000).unref();
+setInterval(()=>{void runHashtags();},24*60*60*1000).unref();
 process.on('SIGTERM',()=>server.close(()=>pool.end()));

@@ -1,3 +1,4 @@
+import { diagnostic, diagnosticError, outcome } from './provider-diagnostics.mjs';
 // Read-only account pulse for Gaetano's verified professional Instagram account.
 // Never fetches followers, conversations, DMs, owner account information or tokens.
 export function publicAccountPulse(row){
@@ -31,24 +32,29 @@ export function createAccountObserver({pool,installedToken,meta,igId,configured,
     await pool.query("ALTER TABLE gaetano_ig_pulse ADD COLUMN IF NOT EXISTS profile_flags JSONB");
   }
   async function observe(){
-    if(working)return;
+    if(working)return outcome('busy');
     working=true;
+    let checks=0,successes=0;
+    const diagnostics=[];
     try{
-      if(!configured())return;
+      if(!configured())return outcome('blocked',{diagnostics:[{category:'not_configured'}]});
       await initialize();
       const prev=await pool.query("SELECT checked_at FROM gaetano_ig_pulse WHERE id='gaetano'");
-      if(prev.rows[0]?.checked_at && Date.now()-new Date(prev.rows[0].checked_at).getTime()<3*60*60*1000)return;
+      if(prev.rows[0]?.checked_at && Date.now()-new Date(prev.rows[0].checked_at).getTime()<3*60*60*1000)return outcome('skipped',{skips:1});
       const {token}=await installedToken();
       let profile,flags=null;
+      checks++;
       try {
         profile=await meta(igId,token,{fields:'username,followers_count,follows_count,media_count,biography,website,has_profile_pic'});
         flags={biographyConfigured:Boolean(profile.biography?.trim()),websiteConfigured:Boolean(profile.website?.trim()),profilePictureConfigured:typeof profile.has_profile_pic==='boolean'?profile.has_profile_pic:null};
       }catch {
         profile=await meta(igId,token,{fields:'username,followers_count,follows_count,media_count'});
       }
-      if(!validateOwnedProfile(profile,username))throw Error('profile_mismatch');
+      if(!validateOwnedProfile(profile,username))throw diagnosticError('account_mismatch');
+      successes++;
       let readStatus='media_unavailable',posts=[];
       try{
+        checks++;
         const data=await meta(igId+'/media',token,{fields:'id,media_type,permalink,timestamp,like_count,comments_count',limit:10});
         if(!Array.isArray(data.data))throw Error('media_invalid');
         posts=data.data.filter(p=>typeof p.permalink==='string').slice(0,10).map(p=>({
@@ -57,7 +63,9 @@ export function createAccountObserver({pool,installedToken,meta,igId,configured,
           comments_count:Number.isSafeInteger(p.comments_count)?p.comments_count:null
         }));
         readStatus='ok';
-      }catch{
+        successes++;
+      }catch(err){
+        diagnostics.push(diagnostic(err));
         // Never report a confirmed empty feed if the media read failed.
         console.log('gaetano_owned_media_unavailable');
       }
@@ -65,7 +73,8 @@ export function createAccountObserver({pool,installedToken,meta,igId,configured,
         username,profile.media_count??null,profile.followers_count??null,profile.follows_count??null,JSON.stringify(posts),readStatus,JSON.stringify(flags)
       ]);
       console.log('gaetano_account_pulse_observed status='+readStatus);
-    }catch{console.log('gaetano_account_pulse_unavailable')}
+      return outcome(readStatus==='ok'?'succeeded':'partial',{checks,successes,diagnostics});
+    }catch(err){console.log('gaetano_account_pulse_unavailable');return outcome('failed',{checks,successes,diagnostics:[...diagnostics,diagnostic(err)]});}
     finally{working=false}
   }
   async function read(){
