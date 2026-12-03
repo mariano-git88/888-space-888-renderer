@@ -13,14 +13,18 @@ export function makeResearchCollector({ pool, installedToken, meta, igId, approv
     const diagnostics=[];
     try {
       if(!configured()) { console.log('gaetano_research_not_configured'); return outcome('blocked',{diagnostics:[{category:'not_configured'}]}); }
-      const { token }=await installedToken();
+      const { token, authorizedAt }=await installedToken();
+      const authorizationTime=authorizedAt?new Date(authorizedAt).getTime():0;
       await initialize();
       const targets=[...approved].slice(0,8);
       for(const username of targets) {
         try {
-          const prev=await pool.query("SELECT last_scan_at FROM gaetano_research_scans WHERE username=$1",[username]);
-          const last=prev.rows[0]?.last_scan_at?new Date(prev.rows[0].last_scan_at).getTime():0;
-          if(last && Date.now()-last < 20*60*60*1000){skips++;continue;}
+          const prev=await pool.query("SELECT last_scan_at,last_status FROM gaetano_research_scans WHERE username=$1",[username]);
+          const previousScan=prev.rows[0];
+          const last=previousScan?.last_scan_at?new Date(previousScan.last_scan_at).getTime():0;
+          const recentlyScanned=last && Date.now()-last < 20*60*60*1000;
+          const reauthorizedAfterFailure=previousScan?.last_status==='unavailable' && authorizationTime>last;
+          if(recentlyScanned && !reauthorizedAfterFailure){skips++;continue;}
           checks++;
           const count=3;
           const base='business_discovery.username('+username+'){username,media.limit('+count+'){id,caption,media_type,permalink,timestamp';
