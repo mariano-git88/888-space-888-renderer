@@ -108,7 +108,10 @@ async function callback(req,res,u){
     console.log('gaetano_mentions_page_subscription '+enrollment);
     return page(res,200,'Mention-capable login connected for Gaetano. Linked Page subscription: '+enrollment+'. Check the Instagram mentions field and Advanced Access in Meta App Dashboard.');
   }
-  return page(res,200,'Research login connected for Gaetano. This tab may be closed.');
+  res.once('finish',()=>{
+    void runResearch().catch(()=>console.error('gaetano_research_post_login_scan_failed'));
+  });
+  return page(res,200,'Research login connected for Gaetano. A fresh research check has been requested. This tab may be closed.');
  }catch(err){console.error('gaetano_meta_authorization_failed');return page(res,503,'Could not complete authorization. Existing Instagram connections are unchanged.');}
 }
 const researchCollector=makeResearchCollector({pool,installedToken,meta,igId:e.META_IG_ID,approved,sanitizeDiscovery,configured});
